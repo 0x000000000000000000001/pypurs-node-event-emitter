@@ -9,3 +9,7 @@
 /.psa*
 /.spago
 /.vscode
+.spago/
+__pycache__/
+.pytest_cache/
+.venv/
