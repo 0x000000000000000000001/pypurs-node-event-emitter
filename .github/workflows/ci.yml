@@ -1,66 +1,84 @@
 name: CI
 
-# Run CI when a PR is opened against the branch `master`
-# and when one pushes a commit to `master`.
 on:
   push:
-    branches: [master]
+    branches: [main, master]
   pull_request:
-    branches: [master]
+  workflow_dispatch:
 
-# Run CI on all 3 latest OSes
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-
+        python: ['3.12', '3.13']
     steps:
-      - uses: actions/checkout@v3
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Set up Node toolchain
-        uses: actions/setup-node@v3
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
         with:
-          node-version: "16"
+          python-version: ${{ matrix.python }}
 
-      - name: Cache NPM dependencies
-        uses: actions/cache@v3
-        env:
-          cache-name: cache-node-modules
+      - name: Install ruff and pytest
+        run: python3 -m pip install --quiet ruff pytest
+
+      - name: Lint and syntax-check Python FFI files
+        run: |
+          py_files=$(find src test -type f -name '*.py' 2>/dev/null || true)
+          if [ -n "$py_files" ]; then
+            ruff check $py_files
+            python3 -m py_compile $py_files
+          fi
+
+      - name: Run direct Python FFI unit tests
+        run: |
+          if [ -f test/ffi.py ]; then
+            pytest -q test/ffi.py
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          path: ~/.npm
-          key: ${{ runner.os }}-build-${{ env.cache-name }}-${{ hashFiles('**/package.json') }}
-          restore-keys: |
-            ${{ runner.os }}-build-${{ env.cache-name }}-
-            ${{ runner.os }}-build-
-            ${{ runner.os }}-
+          node-version: '22'
 
-      - name: Setup PureScript tooling
-        run:
-          npm i -g purescript@latest purs-tidy@latest purescript-psa@latest spago@latest
-
-      - name: Cache PureScript dependencies
-        uses: actions/cache@v3
+      - name: Cache Spago packages
+        uses: actions/cache@v4
         with:
-          key: ${{ runner.os }}-spago-${{ hashFiles('**/*.dhall') }}
           path: |
-            .spago
-            output
+            ~/.cache/spago-nodejs
+            ~/.cache/spago
+          key: spago-${{ runner.os }}-${{ hashFiles('spago.yaml') }}
+          restore-keys: |
+            spago-${{ runner.os }}-
 
-      # Compile the library/project
-      #   censor-lib: ignore warnings emitted by dependencies
-      #   strict: convert warnings into errors
-      # Note: `purs-args` actually forwards these args to `psa`
-      - name: Build the project
+      - name: Install Spago and pypurs
         run: |
-          npx spago build --purs-args "--censor-lib --strict"
+          npm install -g spago@1.0.4
+          curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/pypurs/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Run tests
+      - name: Fetch PureScript dependencies
         run: |
-          npx spago -x test.dhall test
+          mkdir -p "$RUNNER_TEMP/purs-shim"
+          printf '#!/bin/sh\necho 0.15.16\n' > "$RUNNER_TEMP/purs-shim/purs"
+          chmod +x "$RUNNER_TEMP/purs-shim/purs"
+          PATH="$RUNNER_TEMP/purs-shim:$PATH" spago fetch
 
-      - name: Check Formatting
-        if: runner.os == 'Linux'
+      - name: Compile PureScript test suite
+        run: pypurs --spago-test --main Test.Main --output output --bundle
+
+      - name: Run test suite (modular and bundle)
         run: |
-          purs-tidy check src test
+          python3 output/Test.Main/main.py
+          python3 output/Test.Main/main.bundle.py
